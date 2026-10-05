@@ -63,19 +63,18 @@ The cluster and network configuration was done manually.
 
 ```text
 .
-├── spark_clean.py
-├── ray_clean.py
-├── report.pdf
-├── report.tex
+├── spark_clean.py            # PySpark pipeline
+├── ray_clean.py              # Ray Data pipeline
+├── AIOPS_REPORT_3.pdf        # benchmark report
+├── AI_DISCLOSURE.md          # AI usage disclosure
 ├── README.md
-└── screenshots/
-    ├── spark_master_final.png
-    ├── spark_executors.png
-    ├── spark_stages.png
-    ├── spark_jobs.png
-    ├── ray_dashboard_final.png
-    ├── ray_jobs.png
-    └── ray_status_resources.png
+├── spark_master_final.png    # Spark Master UI, 2 workers
+├── spark_executors.png       # Spark UI executors (4040)
+├── spark_stages.png          # Spark UI stages (4040)
+├── spark_jobs.png            # Spark UI jobs (4040)
+├── ray_dashboard_final.png   # Ray Dashboard, cluster view
+├── ray_jobs.png              # Ray Dashboard jobs
+└── ray_status_resources.png  # Ray cluster resources
 ```
 
 ## Running
@@ -188,7 +187,12 @@ on runtime for this workload.
 
 The full methodology, results, resource analysis, UDF deep-dive, tuning
 discussion, cluster evidence and AI-first vs BI-first discussion are in
-`report.pdf`.
+`AIOPS_REPORT_3.pdf`.
+
+## AI Disclosure
+
+AI tools were used as learning, debugging and development assistants. Details
+are in `AI_DISCLOSURE.md`.
 
 ## Assignment
 
