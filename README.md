@@ -1,1 +1,195 @@
-# AI_OPS_ASSIGNMENT3
+# DA3408 A3: Spark vs. Ray, The Data Engineering Duel
+
+This project compares Apache Spark and Ray on the same distributed data
+preprocessing workload using the NYC Yellow Taxi dataset.
+
+It compares the two frameworks on:
+
+- End-to-end execution time
+- CPU and memory utilization
+- Python UDF overhead
+- Distributed cluster execution (two workers each)
+
+## Dataset
+
+NYC TLC Yellow Taxi Parquet data for 2023-2025:
+
+- 36 monthly Parquet files, about 2.1 GB
+- NYC Taxi Zone lookup table (265 locations)
+
+The input data is not included in this repository.
+
+## Preprocessing Pipeline
+
+The same logical pipeline was implemented in Spark and Ray:
+
+1. Ingest the 36 monthly Parquet files.
+2. Select and cast the eight common trip columns.
+3. Remove rows with nulls in the key trip fields.
+4. Remove exact duplicate rows.
+5. Left join the Taxi Zone lookup for pickup and dropoff locations.
+6. Calculate average speed with a custom Python function
+   (`trip_distance / duration_hours`, null if duration is not positive,
+   rounded to 4 decimals).
+7. Export the result to Parquet.
+
+Both outputs contain **128,202,540 rows**.
+
+**One implementation difference:** Spark uses a global `dropDuplicates()`,
+while Ray deduplicates exactly *within each monthly file*. This is valid for
+this dataset because all 8 duplicate pairs (128,202,548 rows before dedupe,
+128,202,540 after) were checked in Spark and each lies inside a single
+monthly file. See the Performance Tuning section.
+
+## Cluster Configuration
+
+Both frameworks were deployed with Docker on one ARM64 Ubuntu VM
+(4 cores, 8 GB RAM), one cluster at a time.
+
+| Resource | Spark | Ray |
+|---|---:|---:|
+| Workers | 2 | 2 |
+| Worker CPU | 2 cores | 2 CPUs |
+| Worker container memory | 3 GiB | 3 GiB |
+| Total worker CPU | 4 | 4 |
+| Total worker memory | 6 GiB | 6 GiB |
+
+Spark 4.2.0 (PySpark). Ray 2.58.0 (Ray Data). The Spark executor heap is
+set in `spark_clean.py`.
+
+The cluster and network configuration was done manually.
+
+## Files
+
+```text
+.
+├── spark_clean.py
+├── ray_clean.py
+├── report.pdf
+├── report.tex
+├── README.md
+└── screenshots/
+    ├── spark_master_final.png
+    ├── spark_executors.png
+    ├── spark_stages.png
+    ├── spark_jobs.png
+    ├── ray_dashboard_final.png
+    ├── ray_jobs.png
+    └── ray_status_resources.png
+```
+
+## Running
+
+Scripts are run inside the cluster containers, with the data mounted at
+`/data` and a writable `/output` folder. Clear the output folder before each
+run, since Ray appends files and Spark refuses to overwrite.
+
+```bash
+# Spark (adjust the spark-submit path to your image)
+docker exec spark-master /opt/spark/bin/spark-submit /output/spark_clean.py
+
+# Ray (set USE_UDF=0 to run without the UDF)
+docker exec -e USE_UDF=1 ray-head python /output/ray_clean.py
+```
+
+## Benchmark Results
+
+Execution time is wall-clock from ingestion until the Parquet export finished.
+
+| Framework | UDF | Runs (s) | Mean |
+|---|---|---|---:|
+| Spark | OFF | 197.9, 189.1, 229.4 | 205.5 s |
+| Spark | ON | 492.7, 523.6, 538.0 | 518.1 s |
+| Ray | OFF | 88.2, 92.3, 89.1 | 89.9 s |
+| Ray | ON | 367.3, 398.8, 387.5 | 384.5 s |
+
+In one Ray UDF-enabled run (387.5 s) Ray's memory monitor killed a worker and
+retried the task; the run completed. It is included in the mean (the other
+two runs alone average 383.1 s).
+
+### Python UDF overhead (ON minus OFF)
+
+| Framework | OFF | ON | UDF cost |
+|---|---:|---:|---:|
+| Spark | 205.5 s | 518.1 s | 312.6 s (2.52x) |
+| Ray | 89.9 s | 384.5 s | 294.6 s (4.28x) |
+
+The absolute UDF cost is similar in both frameworks. Ray's lower total time
+comes mainly from its UDF-OFF baseline, which is partly due to its cheaper
+per-file dedupe.
+
+## Resource Usage
+
+Highest values sampled by `docker stats` in the resource-logged runs
+(short spikes between samples can be missed, so true peaks may be higher):
+
+| Node | Peak CPU | Peak Memory |
+|---|---:|---:|
+| Spark Master | 173.86% | 1.024 GiB |
+| Spark Worker 1 | 212.06% | 1.876 GiB |
+| Spark Worker 2 | 224.98% | 1.819 GiB |
+| Ray Head | 46.28% | 393.3 MiB |
+| Ray Worker 1 | 202.56% | 2.283 GiB |
+| Ray Worker 2 | 203.37% | 2.010 GiB |
+
+CPU near 200% means about two cores busy. A different Ray UDF-enabled run had a
+transient spike to about 95% of the worker's memory threshold, which caused
+the worker kill mentioned above.
+
+## Output Parity
+
+Both implementations produced:
+
+- 128,202,540 rows
+- 575,383 null `avg_speed_mph` values
+- Spark mean `avg_speed_mph`: 19.626182750252756
+- Ray mean `avg_speed_mph`: 19.626182750252735
+
+The tiny difference between the means is floating-point summation order.
+
+## Performance Tuning Note
+
+An LLM (Claude) was used for logic translation and suggested the following
+optimizations. Cluster and network setup were done manually.
+
+- **Per-file exact deduplication in Ray** (LLM suggestion), replacing the global
+  `groupby`. A global 8-column groupby on 2 files took 907.6 s (200 partitions)
+  and 499.9 s (8 partitions), versus 2.3 s with no dedupe. Spark's check showed
+  all 8 duplicate pairs lie within single files.
+- **Zone lookup read locally per task** (LLM suggestion), since it has only
+  265 rows.
+- **UDF processed in 200,000-row chunks** (LLM suggestion) to reduce temporary
+  memory usage.
+- **Two CPUs per load/dedupe task** to limit concurrency. A large per-task
+  memory reservation was removed because it only reduced parallelism.
+- **Worker memory raised** from 2.5 GiB (runs with OOM kills and retries) to
+  3 GiB, with Spark raised to match.
+
+All benchmark numbers come from actual runs on the configured clusters and can
+be checked against the Spark UI (4040) and Ray Dashboard (8265) screenshots.
+
+## Result
+
+For this Python-heavy preprocessing workload, Ray was faster:
+
+- UDF OFF: 89.9 s vs 205.5 s
+- UDF ON: 384.5 s vs 518.1 s
+
+Ray reached higher worker memory in the logged runs and had a memory-pressure
+kill in one UDF run, while Spark's logged peaks were lower. Ray is the winner
+on runtime for this workload.
+
+- **AI-first:** Ray is attractive because it runs arbitrary Python directly and
+  fits Python ML code, as long as workers have enough memory.
+- **BI-first:** Spark remains a strong choice for structured, DataFrame/SQL
+  analytics, where built-in functions avoid the Python UDF penalty.
+
+## Report
+
+The full methodology, results, resource analysis, UDF deep-dive, tuning
+discussion, cluster evidence and AI-first vs BI-first discussion are in
+`report.pdf`.
+
+## Assignment
+
+DA3408 A3: Spark vs. Ray, The Data Engineering Duel
