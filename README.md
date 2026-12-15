@@ -10,6 +10,16 @@ It compares the two frameworks on:
 - Python UDF overhead
 - Distributed cluster execution (two workers each)
 
+## For TAs: what to check
+
+| Rubric item | Where to look |
+|---|---|
+| Cluster Orchestration (25) | `spark_master_final.png` (Spark Master, 2 alive workers), `spark_executors.png` (4040, 2 executors), `ray_dashboard_final.png` (Ray Dashboard, head + 2 workers), `ray_status_resources.png` (`ray status`, 4 CPU / 6 GiB), setup steps in `cluster/SETUP.md` |
+| Pipeline Parity (25) | `spark_clean.py` and `ray_clean.py`, "Output Parity" section below, Section 3 of the report |
+| Performance Analysis (20) | "Benchmark Results" and "Resource Usage" below, `resource_usage.png`, `spark_jobs.png`, `spark_stages.png`, `ray_jobs.png`, Sections 4 and 5 of the report |
+| UDF Deep-Dive (15) | "Python UDF overhead" table below and Section 6 of the report |
+| Documentation (15) | `AIOPS_REPORT_3.pdf` (5 pages, winner in Section 8), `AI_DISCLOSURE.md`, this README |
+
 ## Dataset
 
 NYC TLC Yellow Taxi Parquet data for 2023-2025:
@@ -41,6 +51,13 @@ this dataset because all 8 duplicate pairs (128,202,548 rows before dedupe,
 128,202,540 after) were checked in Spark and each lies inside a single
 monthly file. See the Performance Tuning section.
 
+**How Ray Data is used:** the pipeline is built and run with `ray.data`
+(`from_items`, `map_batches`, `write_parquet`), with one input item per
+monthly file. The per-file work (reading the Parquet file, null filter, dedupe,
+zone join, UDF) runs in PyArrow inside `map_batches`. I did the dedupe this way
+because the global groupby I tried first was far too slow (numbers in the
+Performance Tuning section).
+
 ## Cluster Configuration
 
 Both frameworks were deployed with Docker on one ARM64 Ubuntu VM
@@ -54,10 +71,21 @@ Both frameworks were deployed with Docker on one ARM64 Ubuntu VM
 | Total worker CPU | 4 | 4 |
 | Total worker memory | 6 GiB | 6 GiB |
 
-Spark 4.2.0 (PySpark). Ray 2.58.0 (Ray Data). The Spark executor heap is
-set in `spark_clean.py`.
+Spark 4.2.0 (PySpark). Ray 2.58.0 (Ray Data).
 
-The cluster and network configuration was done manually.
+The container memory is 3 GiB for both. Inside the Spark workers the executor
+heap is set separately to 1g (`spark.executor.memory` in `spark_clean.py`), and
+the rest of the container is left for the JVM overhead and the Python workers.
+Ray has no separate heap setting, so its worker processes can use the whole
+container.
+
+The cluster and network configuration was done manually. The steps and the
+commands I used are in `cluster/SETUP.md`.
+
+The two DEAD entries in `spark_master_final.png` are older registrations of the
+same two worker containers (same IPs, 172.18.0.3 and 172.18.0.4, different
+worker IDs) from before the workers were restarted. Only the two ALIVE workers
+ran the benchmark.
 
 ## Files
 
@@ -65,9 +93,13 @@ The cluster and network configuration was done manually.
 .
 ├── spark_clean.py            # PySpark pipeline
 ├── ray_clean.py              # Ray Data pipeline
+├── plot_resources.py         # makes resource_usage.png from the table below
 ├── AIOPS_REPORT_3.pdf        # benchmark report
 ├── AI_DISCLOSURE.md          # AI usage disclosure
 ├── README.md
+├── cluster/
+│   └── SETUP.md              # how both clusters were set up
+├── resource_usage.png        # peak CPU and memory per node
 ├── spark_master_final.png    # Spark Master UI, 2 workers
 ├── spark_executors.png       # Spark UI executors (4040)
 ├── spark_stages.png          # Spark UI stages (4040)
@@ -117,6 +149,11 @@ The absolute UDF cost is similar in both frameworks. Ray's lower total time
 comes mainly from its UDF-OFF baseline, which is partly due to its cheaper
 per-file dedupe.
 
+The UDF cost here is the difference between two end-to-end runs (UDF ON minus
+UDF OFF). I did not time the UDF on its own, so this number also contains
+whatever else changes when the UDF is switched on, like the extra memory
+pressure in Ray.
+
 ## Resource Usage
 
 Highest values sampled by `docker stats` in the resource-logged runs
@@ -130,6 +167,8 @@ Highest values sampled by `docker stats` in the resource-logged runs
 | Ray Head | 46.28% | 393.3 MiB |
 | Ray Worker 1 | 202.56% | 2.283 GiB |
 | Ray Worker 2 | 203.37% | 2.010 GiB |
+
+![Peak CPU and memory per node](resource_usage.png)
 
 CPU near 200% means about two cores busy. A different Ray UDF-enabled run had a
 transient spike to about 95% of the worker's memory threshold, which caused
@@ -161,8 +200,9 @@ optimizations. Cluster and network setup were done manually.
   memory usage.
 - **Two CPUs per load/dedupe task** to limit concurrency. A large per-task
   memory reservation was removed because it only reduced parallelism.
-- **Worker memory raised** from 2.5 GiB (runs with OOM kills and retries) to
-  3 GiB, with Spark raised to match.
+- **Worker container memory raised to 3 GiB** for both frameworks (Ray from
+  2.5 GiB, where runs had OOM kills and retries, and Spark from 2 GiB) so the
+  two clusters stay equal. The Spark executor heap stayed at 1g.
 
 All benchmark numbers come from actual runs on the configured clusters and can
 be checked against the Spark UI (4040) and Ray Dashboard (8265) screenshots.
@@ -182,6 +222,16 @@ on runtime for this workload.
   fits Python ML code, as long as workers have enough memory.
 - **BI-first:** Spark remains a strong choice for structured, DataFrame/SQL
   analytics, where built-in functions avoid the Python UDF penalty.
+
+## Limitations
+
+- Both clusters ran on one VM, so network shuffle cost is understated.
+- One dataset and three runs per setting.
+- Ray's per-file dedupe is exact only because the duplicates in this dataset
+  sit inside single files.
+- The UDF cost is measured end to end (ON minus OFF), not timed on its own.
+- `docker stats` numbers are container level and sampled, so they are not
+  directly comparable between a JVM executor and Ray worker processes.
 
 ## Report
 
